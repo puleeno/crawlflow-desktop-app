@@ -374,143 +374,69 @@ def _normalize_product(node):
     }
 
 
-def _parse_iso_ms(value):
-    """ISO8601 -> epoch milliseconds. Tra ve None neu khong parse duoc."""
-    if not value:
-        return None
-    try:
-        from datetime import timezone
-        s = str(value).strip().replace("Z", "+00:00")
-        dt = datetime.fromisoformat(s)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return int(dt.timestamp() * 1000)
-    except Exception:
-        return None
-
-
-def _ms_to_iso(ms):
-    """Epoch milliseconds -> ISO8601 UTC (YYYY-MM-DDTHH:MM:SS.mmmZ)."""
-    from datetime import timezone
-    dt = datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
-    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + ("%03dZ" % (int(ms) % 1000))
-
-
 def _iter_store_search_pages(store_id, log_prefix="[OrekaShop]", max_pages=0, delay_ms=1000):
-    """Paginate ALL products of a store from GraphQL searchProducts.
+    """Paginate products of a store from GraphQL searchProducts.
 
     - limit = 100 (max API cho phep), page = 100 items.
     - Backend chi tra data khi offset < 10000 => toi da 10000 san pham/luot.
-    - Neu shop > 10000 san pham: chia theo khoang createdAt (minDate/maxDate,
-      DateTime) va crawl de quy tung khoang, dam bao lay du totalCount.
-      (Khong chia theo priceMin/priceMax vi filter gia cua Oreka chi match
-      san pham co ca priceMin/priceMax nam trong khoang -> se mat san pham
-      co nhieu SKU lech gia o hai ben moc chia.)
+    - Neu shop > 10000 san pham: chi lay toi da 10000 san pham dau tien
+      (API khong ho tro sort, nen khong the chia theo createdAt de lay them).
     Yield dict: {page_num, offset, nodes, total_count, total_pages, min_date, max_date}.
     """
     limit = OREKA_SEARCH_LIMIT
     capacity = (OREKA_MAX_RESULT_WINDOW // limit) * limit  # 10000
     pages_yielded = 0
-    first_call = True
 
     def do_search(offset, lim=limit, min_date=None, max_date=None):
-        nonlocal first_call
-        if not first_call and delay_ms > 0:
-            time.sleep(delay_ms / 1000.0)
-        first_call = False
-        return _search_products(
-            store_id, offset, lim,
-            min_date=min_date, max_date=max_date,
-        )
-
-    def iter_bucket(min_date, max_date, first_page=None):
         nonlocal pages_yielded
-        if first_page is None:
-            if max_pages and pages_yielded >= max_pages:
-                return
-            total, nodes = do_search(0, min_date=min_date, max_date=max_date)
-        else:
-            total, nodes = first_page
-        if not total or not nodes:
-            return
+        if pages_yielded > 0 and delay_ms > 0:
+            time.sleep(delay_ms / 1000.0)
+        return _search_products(store_id, offset, lim, min_date=min_date, max_date=max_date)
 
-        if total > capacity:
-            lo_ms = _parse_iso_ms(min_date)
-            hi_ms = _parse_iso_ms(max_date)
-            if lo_ms is not None and hi_ms is not None and lo_ms < hi_ms:
-                mid_ms = (lo_ms + hi_ms) // 2
-                crawlflow.log(
-                    "%s Khoang createdAt %s..%s co %d san pham (>%d), tach doi theo thoi gian"
-                    % (log_prefix, min_date, max_date, total, capacity),
-                    "info",
-                )
-                # Newest first (same order as sort=createdAt&order=desc)
-                yield from iter_bucket(_ms_to_iso(mid_ms + 1), max_date)
-                yield from iter_bucket(min_date, _ms_to_iso(mid_ms))
-                return
-            crawlflow.log(
-                "%s Khoang createdAt %s..%s co %d san pham nhung khong the tach them; chi lay toi da %d"
-                % (log_prefix, min_date, max_date, total, capacity),
-                "warn",
-            )
-
-        total_pages = int(math.ceil(total / float(limit)))
-        pages_in_bucket = min(total_pages, capacity // limit)
-        offset = 0
-        page_nodes = nodes
-        for i in range(pages_in_bucket):
-            if max_pages and pages_yielded >= max_pages:
-                return
-            if i > 0:
-                _, page_nodes = do_search(offset, min_date=min_date, max_date=max_date)
-                if not page_nodes:
-                    break
-            pages_yielded += 1
-            yield {
-                "page_num": pages_yielded,
-                "offset": offset,
-                "nodes": page_nodes,
-                "total_count": total,
-                "total_pages": total_pages,
-                "min_date": min_date,
-                "max_date": max_date,
-            }
-            offset += limit
-            if offset >= total:
-                break
-
-    if max_pages and pages_yielded >= max_pages:
-        return
     total_count, nodes = do_search(0)
     if not total_count and not nodes:
         crawlflow.log("%s Khong lay duoc danh sach san pham tu GraphQL" % log_prefix, "warn")
         return
 
-    total_pages = int(math.ceil(total_count / float(limit))) if total_count else 0
     crawlflow.log(
-        "%s Tong so san pham: %d | page size: %d | tong so trang: %d (neu khong gioi han offset)"
-        % (log_prefix, total_count, limit, total_pages),
+        "%s Tong so san pham: %d | page size: %d" % (log_prefix, total_count, limit),
         "info",
     )
 
-    if total_count <= capacity:
-        yield from iter_bucket(None, None, first_page=(total_count, nodes))
-        return
+    effective_limit = min(total_count, capacity)
+    pages_in_range = int(math.ceil(effective_limit / float(limit)))
 
-    crawlflow.log(
-        "%s Shop co %d san pham > %d (gioi han offset cua API). Chia theo khoang createdAt (minDate/maxDate) de lay du san pham."
-        % (log_prefix, total_count, capacity),
-        "info",
-    )
-    _, asc_nodes = do_search(0, lim=1)
-    _, desc_nodes = do_search(0, lim=1)
-    min_date = asc_nodes[0].get("createdAt") if asc_nodes else None
-    max_date = desc_nodes[0].get("createdAt") if desc_nodes else None
-    if min_date and max_date:
-        yield from iter_bucket(min_date, max_date)
-    else:
-        crawlflow.log("%s Khong xac dinh duoc khoang createdAt; crawl toi da %d san pham dau" % (log_prefix, capacity), "warn")
-        yield from iter_bucket(None, None, first_page=(total_count, nodes))
+    offset = 0
+    page_num = 1
+    page_nodes = nodes
+    while offset < effective_limit:
+        if max_pages and page_num > max_pages:
+            break
+        if page_num > 1:
+            _, page_nodes = do_search(offset)
+            if not page_nodes:
+                break
+        pages_yielded += 1
+        yield {
+            "page_num": page_num,
+            "offset": offset,
+            "nodes": page_nodes,
+            "total_count": total_count,
+            "total_pages": pages_in_range,
+            "min_date": None,
+            "max_date": None,
+        }
+        offset += limit
+        page_num += 1
+        if offset >= effective_limit:
+            break
+
+    if total_count > capacity:
+        crawlflow.log(
+            "%s Shop co %d san pham > %d (gioi han offset cua API). Da lay toi da %d san pham dau tien."
+            % (log_prefix, total_count, capacity, capacity),
+            "warn",
+        )
 
 
 def register_presets():
