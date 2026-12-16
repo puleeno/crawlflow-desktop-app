@@ -9,7 +9,7 @@
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -203,55 +203,163 @@ fn get_user_plugins_dir() -> PathBuf {
     get_app_data_dir().join("plugins")
 }
 
+// ── Platform-specific plugin directory resolution (Strategy pattern) ──
+
+/// Trait for resolving the built-in Python plugins directory on a given platform.
+trait PluginDirResolver {
+    fn resolve(&self) -> Option<PathBuf>;
+}
+
+/// Common candidate generation shared across platforms.
+fn plugin_candidates_from_exe(exe_dir: &Path) -> Vec<PathBuf> {
+    let mut c = Vec::new();
+    c.push(exe_dir.join("plugins"));
+    c.push(exe_dir.join("_up_").join("plugins"));
+    c
+}
+
+fn plugin_candidates_from_resources(resources_dir: &Path) -> Vec<PathBuf> {
+    let mut c = Vec::new();
+    c.push(resources_dir.join("plugins"));
+    c.push(resources_dir.join("_up_").join("plugins"));
+    c
+}
+
+fn plugin_candidates_from_app_dir(app_root: &Path) -> Vec<PathBuf> {
+    let mut c = Vec::new();
+    c.push(app_root.join("plugins"));
+    c.push(app_root.join("_up_").join("plugins"));
+    c.push(app_root.join("resources").join("plugins"));
+    c.push(app_root.join("resources").join("_up_").join("plugins"));
+    c
+}
+
+fn first_existing(label: &str, candidates: Vec<PathBuf>) -> Option<PathBuf> {
+    log::info!("[PluginDirResolver:{}] searching {} candidate path(s):", label, candidates.len());
+    for (i, p) in candidates.iter().enumerate() {
+        let exists = p.is_dir();
+        log::info!("[PluginDirResolver:{}]   [{}] {} (exists={})", label, i, p.display(), exists);
+    }
+    let found = candidates.into_iter().find(|p| p.is_dir());
+    match &found {
+        Some(p) => log::info!("[PluginDirResolver:{}] FOUND: {}", label, p.display()),
+        None => log::warn!("[PluginDirResolver:{}] no built-in plugins directory found", label),
+    }
+    found
+}
+
+struct WindowsPluginDirResolver;
+
+impl PluginDirResolver for WindowsPluginDirResolver {
+    fn resolve(&self) -> Option<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                candidates.extend(plugin_candidates_from_exe(exe_dir));
+            }
+        }
+
+        for base in [
+            dirs_next::data_local_dir(), // %LOCALAPPDATA%
+            dirs_next::data_dir(),       // %APPDATA%
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for pkgdir in ["CrawlFlow", "com.CrawlFlow.desktop"] {
+                let root = base.join(pkgdir);
+                candidates.extend(plugin_candidates_from_app_dir(&root));
+            }
+        }
+
+        if let Some(dev) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent() {
+            candidates.push(dev.join("plugins"));
+        }
+
+        first_existing("windows", candidates)
+    }
+}
+
+struct MacOsPluginDirResolver;
+
+impl PluginDirResolver for MacOsPluginDirResolver {
+    fn resolve(&self) -> Option<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+
+        // macOS bundle: exe is in Contents/MacOS/, resources in Contents/Resources/
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                if let Some(contents_dir) = exe_dir.parent() {
+                    let resources_dir = contents_dir.join("Resources");
+                    candidates.extend(plugin_candidates_from_resources(&resources_dir));
+                    // Fallback: exe_dir itself (dev-style layout inside bundle)
+                    candidates.extend(plugin_candidates_from_exe(exe_dir));
+                }
+            }
+        }
+
+        // User data dir (macOS ~/Library/Application Support)
+        for base in [
+            dirs_next::data_dir(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for pkgdir in ["CrawlFlow", "com.CrawlFlow.desktop"] {
+                let root = base.join(pkgdir);
+                candidates.extend(plugin_candidates_from_app_dir(&root));
+            }
+        }
+
+        if let Some(dev) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent() {
+            candidates.push(dev.join("plugins"));
+        }
+
+        first_existing("macos", candidates)
+    }
+}
+
+struct LinuxPluginDirResolver;
+
+impl PluginDirResolver for LinuxPluginDirResolver {
+    fn resolve(&self) -> Option<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                candidates.extend(plugin_candidates_from_exe(exe_dir));
+            }
+        }
+
+        // XDG data dir (~/.local/share)
+        if let Some(data_dir) = dirs_next::data_local_dir() {
+            for pkgdir in ["CrawlFlow", "com.CrawlFlow.desktop"] {
+                let root = data_dir.join(pkgdir);
+                candidates.extend(plugin_candidates_from_app_dir(&root));
+            }
+        }
+
+        if let Some(dev) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent() {
+            candidates.push(dev.join("plugins"));
+        }
+
+        first_existing("linux", candidates)
+    }
+}
+
+/// Factory: detect the target OS and return the appropriate resolver.
+fn create_plugin_dir_resolver() -> Box<dyn PluginDirResolver> {
+    match std::env::consts::OS {
+        "windows" => Box::new(WindowsPluginDirResolver),
+        "macos" => Box::new(MacOsPluginDirResolver),
+        "linux" => Box::new(LinuxPluginDirResolver),
+        _ => Box::new(WindowsPluginDirResolver), // safe fallback
+    }
+}
+
 fn get_builtin_plugins_dir() -> Option<PathBuf> {
-    // The bundled plugin resources can live in several Windows locations
-    // depending on whether the app is installed per-user or per-machine:
-    //   - beside the service exe (install dir): ./plugins, ./_up_/plugins
-    //   - the product resource dir under LOCALAPPDATA: ...\CrawlFlow\...
-    //   - the identifier dir under Roaming/Local: ...\com.CrawlFlow.desktop\...
-    // plus the macOS bundle layout <app>/Contents/Resources/... . We probe
-    // every plausible candidate and use the first that exists.
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            candidates.push(exe_dir.join("plugins"));
-            candidates.push(exe_dir.join("_up_").join("plugins"));
-            candidates.push(exe_dir.join("Resources").join("plugins"));
-            candidates.push(exe_dir.join("Resources").join("_up_").join("plugins"));
-        }
-    }
-
-    // Per-user data/resource dirs (covers INSTDIR elsewhere but plugins shipped
-    // under the user's LOCALAPPDATA, e.g. ...\CrawlFlow\_up_\plugins).
-for base in [
-        dirs_next::data_dir(),      // Roaming (Windows %APPDATA%)
-        dirs_next::data_local_dir(), // Local (Windows %LOCALAPPDATA%)
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for pkgdir in ["CrawlFlow", "com.CrawlFlow.desktop"] {
-            let root = base.join(pkgdir);
-            candidates.push(root.join("plugins"));
-            candidates.push(root.join("_up_").join("plugins"));
-            candidates.push(root.join("resources").join("plugins"));
-            candidates.push(root.join("resources").join("_up_").join("plugins"));
-        }
-    }
-
-    // Also the dev workspace (not shipped binaries).
-    if let Some(dev) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent() {
-        candidates.push(dev.join("plugins"));
-    }
-
-    for candidate in candidates {
-        if candidate.is_dir() {
-            return Some(candidate);
-        }
-    }
-
-    None
+    create_plugin_dir_resolver().resolve()
 }
 
 fn resolve_python_path_for_service() {

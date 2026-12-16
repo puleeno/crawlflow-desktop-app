@@ -16,5 +16,4 @@ fn main() {
     }
 
     tauri_build::build();
-    pyo3_build_config::add_python_framework_link_args();
 }
