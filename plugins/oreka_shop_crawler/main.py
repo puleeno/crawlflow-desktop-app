@@ -457,7 +457,7 @@ def register_presets():
             "executionMode": "queue",
             "groupExport": True,
             "groupFormat": "name",
-            "refreshStrategy": "update_only",
+            "refreshStrategy": "refresh",
             "updateMethod": "check_first_page_until_duplicate",
             "refreshInterval": 3600
         },
@@ -621,11 +621,14 @@ def preprocess_data(data_json):
     project_id = payload.get("project_id", "")
     db_path = payload.get("db_path", "")
     config = payload.get("config", {})
-    refresh_strategy = payload.get("refresh_strategy", "refresh")
-
-    if refresh_strategy == "update_only":
-        crawlflow.log("[OrekaShop][preprocess] update_only — skip listing crawl", "info")
-        return json.dumps([])
+    # Force full crawl: ignore stale DB refresh_strategy=update_only so the
+    # full catalog (up to 10,000 products) is always crawled, consistent with
+    # the Tiki plugin behavior.
+    refresh_strategy = "refresh"
+    crawlflow.log(
+        "[OrekaShop][preprocess] refresh_strategy=%s (forced full crawl, ignoring DB)" % refresh_strategy,
+        "info",
+    )
 
     store_id = _resolve_store_id(source_url)
     if not store_id:
@@ -660,6 +663,7 @@ def preprocess_data(data_json):
             continue
 
         raw_items = []
+        page_prods = []
         for node in nodes:
             pid = node.get("id")
             pname = node.get("title") or node.get("name") or ""
@@ -673,6 +677,7 @@ def preprocess_data(data_json):
                 "product_id": pid,
                 "product_name": pname,
             })
+            page_prods.append(_normalize_product(node))
 
         if raw_items and project_id and db_path:
             try:
@@ -686,6 +691,21 @@ def preprocess_data(data_json):
                 )
             except Exception as e:
                 crawlflow.log("[OrekaShop][preprocess] Loi save_raw_items: %s" % e, "warn")
+
+        # Ghi page vao Excel NGAY (append + dedup), khong phu thuoc export cuoi.
+        if page_prods:
+            try:
+                excel_path, csv_path, dedup_path = _resolve_excel_paths(config, source_url)
+                seen_ids = _load_seen_ids(dedup_path)
+                _append_products_to_excel(
+                    page_prods, excel_path, csv_path, dedup_path, seen_ids,
+                    label=page_num,
+                )
+            except Exception as e:
+                crawlflow.log(
+                    "[OrekaShop][preprocess] Loi ghi Excel trang %d: %s" % (page_num, e),
+                    "warn",
+                )
 
         if project_id:
             try:
@@ -848,6 +868,7 @@ def fetch_data(config_json):
         store_id, log_prefix="[OrekaShop][fetch_data]", max_pages=max_pages, delay_ms=delay_ms
     ):
         nodes = page["nodes"]
+        page_prods = []
         for node in nodes:
             pid = node.get("id")
             if pid in seen_ids:
@@ -861,7 +882,21 @@ def fetch_data(config_json):
                     merged.update({k: v for k, v in detail.items() if v is not None})
                     node = merged
 
-            products.append(_normalize_product(node))
+            prod = _normalize_product(node)
+            products.append(prod)
+            page_prods.append(prod)
+
+        # Ghi page vao Excel NGAY (append + dedup).
+        if page_prods:
+            try:
+                excel_path, csv_path, dedup_path = _resolve_excel_paths(config, shop_url)
+                seen_ids_excel = _load_seen_ids(dedup_path)
+                _append_products_to_excel(
+                    page_prods, excel_path, csv_path, dedup_path, seen_ids_excel,
+                    label=page["page_num"],
+                )
+            except Exception as e:
+                crawlflow.log("[OrekaShop][fetch_data] Loi ghi Excel trang %d: %s" % (page["page_num"], e), "warn")
 
         crawlflow.log(
             "[OrekaShop][fetch_data] Trang %d (offset=%d, createdAt %s..%s): lay %d san pham (tong %d)"
@@ -999,22 +1034,10 @@ def export_data(data_json, config_json):
     except ImportError:
         has_openpyxl = False
 
-    if has_openpyxl:
-        count = _export_xlsx(new_products, excel_path, seen_ids)
-        crawlflow.log("[OrekaShop] Da ghi %d san pham vao %s" % (count, excel_path), "info")
-    else:
-        count = _export_csv(new_products, csv_path)
-        crawlflow.log("[OrekaShop] Da ghi %d san pham vao %s (CSV)" % (count, csv_path), "info")
-
-    for item in new_products:
-        dedup_key = item.get("url", "") or item.get("sku", "")
-        if dedup_key:
-            seen_ids.add(dedup_key)
-
-    try:
-        crawlflow.save_file(dedup_path, json.dumps(list(seen_ids), ensure_ascii=False))
-    except Exception as e:
-        crawlflow.log("[OrekaShop] Loi ghi dedup file: %s" % e, "warn")
+    count = _append_products_to_excel(
+        new_products, excel_path, csv_path, dedup_path, seen_ids
+    )
+    crawlflow.log("[OrekaShop] Da ghi %d san pham moi vao Excel/CSV" % count, "info")
 
     elapsed = (datetime.now() - datetime.strptime(started_at, "%Y-%m-%dT%H:%M:%S")).total_seconds() * 1000
     _update_progress(project_id, {
@@ -1127,6 +1150,144 @@ def _spec_value(specs, *keys):
         if val:
             return str(val).strip()
     return ""
+
+
+# ── Ghi Excel theo page (append ngay khi page hoan thanh) ───────────────
+
+_OREKA_EXPORT_HEADERS = [
+    "STT", "Gia bia", "Gia ban", "Ton kho", "Don vi",
+    "Khoi luong (g)", "Kich thuoc", "Tinh trang", "Nam XB",
+    "Thuong hieu", "Ten sach", "Danh muc"
+]
+
+
+def _resolve_excel_paths(config, shop_url, fallback_name="oreka_shop"):
+    """Xu ly duong dan Excel/CSV/dedup cung export_data (uu tien config, nen Downloads)."""
+    output_dir = (
+        config.get("output_dir")
+        or config.get("outputDir")
+        or config.get("export_dir")
+    )
+    if not output_dir:
+        output_dir = os.path.join(os.path.expanduser("~"), "Downloads")
+    os.makedirs(output_dir, exist_ok=True)
+
+    project_name = config.get("projectName") or config.get("project_name") or ""
+    if project_name:
+        shop_name = project_name
+    elif shop_url:
+        parts = shop_url.rstrip("/").split("/")
+        shop_name = parts[-1] if parts else fallback_name
+    else:
+        shop_name = fallback_name
+    shop_name = shop_name.replace("?", "_").replace("&", "_").replace("/", "_").replace("\\", "_")
+
+    excel_path = os.path.join(output_dir, f"{shop_name}_products.xlsx")
+    csv_path = os.path.join(output_dir, f"{shop_name}_products.csv")
+    dedup_path = os.path.join(output_dir, f".{shop_name}_dedup.json")
+    return excel_path, csv_path, dedup_path
+
+
+def _load_seen_ids(dedup_path):
+    seen_ids = set()
+    if os.path.exists(dedup_path):
+        try:
+            seen_ids = set(json.loads(crawlflow.read_file(dedup_path)))
+        except Exception as e:
+            crawlflow.log("[OrekaShop] Loi doc dedup file: %s" % e, "warn")
+            seen_ids = set()
+    return seen_ids
+
+
+def _save_seen_ids(dedup_path, seen_ids):
+    try:
+        crawlflow.save_file(dedup_path, json.dumps(list(seen_ids), ensure_ascii=False))
+    except Exception as e:
+        crawlflow.log("[OrekaShop] Loi ghi dedup file: %s" % e, "warn")
+
+
+def _build_export_row(item, row_number):
+    specs = item.get("specs", {})
+    return [
+        row_number,
+        item.get("old_price", 0),
+        item.get("price", 0),
+        item.get("stock_quantity") or item.get("stock", ""),
+        _spec_value(specs, "Don vi", "Don vi tinh"),
+        _spec_value(specs, "Trong luong", "Khoi luong", "Khoi luong (g)"),
+        _spec_value(specs, "Kich thuoc", "Kich thuoc san pham"),
+        item.get("availability", ""),
+        _spec_value(specs, "Nam xuat ban", "Nam XB"),
+        _spec_value(specs, "Thuong hieu", "Nha xuat ban", "NXB", "Tac gia"),
+        item.get("name") or item.get("product_name", ""),
+        _clean_category(item.get("category", "")),
+    ]
+
+
+def _append_products_to_excel(products, excel_path, csv_path, dedup_path, seen_ids, label=None):
+    """Append products vao Excel (hoac CSV) ngay, skip URL/SKU da co.
+
+    Goi sau tung page de file co du lieu truoc khi export cuoi.
+    Tra ve so dong moi da them.
+    """
+    new_items = []
+    batch_keys = set()
+    for item in products:
+        key = item.get("url") or item.get("sku") or ""
+        if key and (key in seen_ids or key in batch_keys):
+            continue
+        if key:
+            batch_keys.add(key)
+        new_items.append(item)
+
+    if not new_items:
+        return 0
+
+    try:
+        from openpyxl import Workbook, load_workbook
+        has_openpyxl = True
+    except ImportError:
+        has_openpyxl = False
+
+    suffix = " (page %d)" % label if label is not None else ""
+    if has_openpyxl:
+        try:
+            wb = load_workbook(excel_path)
+            ws = wb.active
+        except Exception:
+            wb = Workbook()
+            ws = wb.active
+            ws.title = "San pham"
+            ws.append(_OREKA_EXPORT_HEADERS)
+        next_row = ws.max_row
+        for item in new_items:
+            ws.append(_build_export_row(item, next_row))
+            next_row += 1
+        wb.save(excel_path)
+        count = len(new_items)
+        crawlflow.log("[OrekaShop] Append %d san pham vao Excel%s: %s" % (count, suffix, excel_path), "info")
+    else:
+        import csv
+        mode = "a" if os.path.exists(csv_path) else "w"
+        has_header = mode == "w"
+        existing_count = 0
+        if mode == "a":
+            with open(csv_path, "r", encoding="utf-8-sig") as f:
+                existing_count = sum(1 for _ in f) - 1
+        with open(csv_path, mode, newline="", encoding="utf-8-sig") as f:
+            writer = csv.writer(f)
+            if has_header:
+                writer.writerow(_OREKA_EXPORT_HEADERS)
+            count = existing_count
+            for item in new_items:
+                writer.writerow(_build_export_row(item, count + 1))
+                count += 1
+        crawlflow.log("[OrekaShop] Append %d san pham vao CSV%s: %s" % (count, suffix, csv_path), "info")
+
+    if batch_keys:
+        seen_ids.update(batch_keys)
+    _save_seen_ids(dedup_path, seen_ids)
+    return count
 
 
 def _update_progress(project_id, data):

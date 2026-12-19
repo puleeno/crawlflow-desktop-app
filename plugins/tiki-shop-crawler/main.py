@@ -91,7 +91,7 @@ def register_presets():
             "executionMode": "queue",
             "groupExport": True,
             "groupFormat": "name",
-            "refreshStrategy": "update_only",
+            "refreshStrategy": "refresh",
             "updateMethod": "check_first_page_until_duplicate",
             "refreshInterval": 3600
         },
@@ -455,6 +455,297 @@ def _tiki_listing_url(base_url, cursor):
     ))
 
 
+TIKI_API_ORIGIN = "https://api.tiki.vn"
+
+
+def _cfg_get_first(config, *keys, default=None):
+    """Lay gia tri dau tien ton tai trong config theo cac key."""
+    for k in keys:
+        if config and k in config and config[k] is not None:
+            return config[k]
+    return default
+
+
+def _detect_seller_id(shop_url, client_type="chrome", headless=False):
+    """Deprecated: seller_id nay duoc lay tu shop HTML trong _init_tiki_session
+    (Chrome 1 lan). Ham nay van mo Chrome de fetch, nen khong dung nen ca.
+    """
+    return None
+
+
+_TIKI_COOKIES = []  # list of {"name","value","domain","path"} from init_tiki_session
+_TIKI_SELLER_ID = None
+
+
+def _cookies_to_header(cookies):
+    """Chuyen danh sach cookies thanh Cookie header string."""
+    if not cookies:
+        return ""
+    parts = []
+    for c in cookies:
+        name = c.get("name") or ""
+        value = c.get("value") or ""
+        if name:
+            parts.append(f"{name}={value}")
+    return "; ".join(parts)
+
+
+def _extract_seller_id_from_html(html):
+    """Lay seller_id tu HTML shop (__NEXT_DATA__ / regex)."""
+    if not html:
+        return None
+    next_data = _extract_next_data(html)
+    if isinstance(next_data, dict):
+        initial_state = next_data.get("props", {}).get("initialState", {})
+        for node in _iter_dicts_with_key(initial_state, "seller_id"):
+            sid = node.get("seller_id")
+            if sid is not None:
+                return str(sid)
+    import re as _re
+    m = _re.search(r'"seller"\s*:\s*\{\s*"id"\s*:\s*(\d+)', html)
+    if m:
+        return m.group(1)
+    m = _re.search(r'"sellerId"\s*:\s*(\d+)', html)
+    if m:
+        return m.group(1)
+    m = _re.search(r'"seller_id"\s*:\s*(\d+)', html)
+    if m:
+        return m.group(1)
+    return None
+
+
+def _init_tiki_session(shop_url, collection_id, category_id):
+    """Chrome 1 lan: visit shop page (lay HTML -> seller_id) + API base (lay cookies).
+
+    Tra ve cookies vao _TIKI_COOKIES va seller_id vao _TIKI_SELLER_ID.
+    Chi mo Chrome o day; cac request API sau nay dung reqwest (Python).
+    """
+    global _TIKI_COOKIES, _TIKI_SELLER_ID
+    shop_url = _tiki_shop_url(shop_url)
+    api_base_url = f"{TIKI_API_ORIGIN}/seller-store/v2/collections/{collection_id}/products"
+    try:
+        data = json.loads(crawlflow.init_tiki_session_full(shop_url, api_base_url))
+        cookies = data.get("cookies", [])
+        html = data.get("html", "")
+        _TIKI_COOKIES = cookies if isinstance(cookies, list) else []
+        sid = _extract_seller_id_from_html(html)
+        if sid:
+            _TIKI_SELLER_ID = sid
+        crawlflow.log(
+            f"[TikiShop] Init Chrome 1 lan: {len(_TIKI_COOKIES)} cookies, seller_id={_TIKI_SELLER_ID or 'unknown'}",
+            "info",
+        )
+        if not _TIKI_COOKIES:
+            crawlflow.log("[TikiShop] Khong lay duoc cookies tu Chrome", "warn")
+    except Exception as e:
+        crawlflow.log(f"[TikiShop] Loi init_tiki_session: {e}", "warn")
+        _TIKI_COOKIES = []
+
+
+def _tiki_api_products(seller_id, collection_id, category_id, cursor, limit, client_type="chrome", headless=False):
+    """Goi Tiki API (reqwest) lay danh sach san pham cua shop/theo danh muc.
+
+    Endpoint: GET https://api.tiki.vn/seller-store/v2/collections/{cid}/products
+    Params: seller_id, cursor, category, limit
+
+    Chi dung reqwest (Python). Cookies la session tu Chrome init truoc do.
+    Khong gui Accept-Encoding de reqwest tu decompress (tran van binh).
+    """
+    url = f"{TIKI_API_ORIGIN}/seller-store/v2/collections/{collection_id}/products"
+    params = {
+        "seller_id": str(seller_id),
+        "cursor": str(cursor),
+        "category": str(category_id),
+        "limit": str(limit),
+    }
+    query = urllib.parse.urlencode(params)
+    full_url = f"{url}?{query}"
+    crawlflow.log(
+        f"[TikiShop] API {full_url}", "debug",
+    )
+    try:
+        # Dung reqwest voi cookies tu Chrome init (khong can Chrome cho moi page).
+        cookie_header = _cookies_to_header(_TIKI_COOKIES)
+        def _call_api():
+            headers = [
+                ("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"),
+                ("Accept", "application/json, text/plain, */*"),
+                ("Accept-Language", "en-US,en;q=0.9"),
+                ("Referer", "https://tiki.vn/"),
+                ("Origin", "https://tiki.vn"),
+                ("x-source", "local"),
+                ("Sec-Fetch-Dest", "empty"),
+                ("Sec-Fetch-Mode", "cors"),
+                ("Sec-Fetch-Site", "same-site"),
+                ("Connection", "keep-alive"),
+            ]
+            if cookie_header:
+                headers.append(("Cookie", cookie_header))
+                headers.append(("Cookie", cookie_header))
+            raw = crawlflow.fetch_url(full_url, headers, "reqwest", None)
+            result = json.loads(raw) if isinstance(raw, str) else raw
+            body = result.get("body", "") if isinstance(result, dict) else ""
+            if not body or not body.strip():
+                crawlflow.log(f"[TikiShop] API tra ve body rong (cursor={cursor})", "warn")
+                return None
+            try:
+                data = json.loads(body) if isinstance(body, str) else body
+            except (ValueError, json.JSONDecodeError) as je:
+                crawlflow.log(
+                    f"[TikiShop] API body khong phai JSON (cursor={cursor}): "
+                    f"{body[:200]}", "warn",
+                )
+                return "BADJSON"
+            return data
+
+        data = _call_api()
+        if data is None:
+            # Body rong — thu lam moi session va goi lai
+            crawlflow.log(
+                f"[TikiShop] API tra ve body rong (cursor={cursor}), lam moi session",
+                "warn",
+            )
+            _init_tiki_session(
+                f"{TIKI_ORIGIN}/cua-hang/tiki-trading",
+                collection_id, category_id,
+            )
+            data = _call_api()
+            if data is None:
+                crawlflow.log(
+                    f"[TikiShop] API van tra ve body rong sau lam moi (cursor={cursor})",
+                    "warn",
+                )
+                return [], False
+
+        # Kiem tra loi session het han hoac tra ve HTML (bot challenge)
+        need_refresh = False
+        if isinstance(data, dict) and data.get("message") == "Request is invalid":
+            need_refresh = True
+        elif data == "HTML" or data == "BADJSON":
+            need_refresh = True
+
+        if need_refresh:
+            crawlflow.log(
+                f"[TikiShop] API session/cookie khong hop le (cursor={cursor}),"
+                " lam moi cookie bang Chrome init lai", "warn",
+            )
+            # Lam moi session: Chrome init lai (visit shop + API base) -> lay cookies moi
+            _init_tiki_session(
+                f"{TIKI_ORIGIN}/cua-hang/tiki-trading",
+                collection_id, category_id,
+            )
+            data = _call_api()
+            if data is None or data == "HTML" or data == "BADJSON":
+                crawlflow.log(
+                    f"[TikiShop] API van tra ve du lieu khong hop le sau lam moi (cursor={cursor})",
+                    "warn",
+                )
+                return [], False
+            if isinstance(data, dict) and data.get("message") == "Request is invalid":
+                crawlflow.log(
+                    f"[TikiShop] API van bao 'Request is invalid' sau lam moi (cursor={cursor})",
+                    "warn",
+                )
+                return [], False
+
+        products = []
+        if isinstance(data, dict):
+            # Thu nhung vi tri co the chua danh sach san pham
+            products = (
+                data.get("data", {})
+                if isinstance(data.get("data"), dict)
+                else {}
+            ).get("products", [])
+            if not products:
+                products = data.get("products", [])
+            if not products:
+                products = data.get("data", [])
+            if not products:
+                products = data.get("items", [])
+        elif isinstance(data, list):
+            products = data
+        if not isinstance(products, list):
+            products = []
+        # Kiem tra co trang tiep theo khong (neu tra ve du limit => co the co trang tiep)
+        has_more = len(products) >= limit
+        crawlflow.log(
+            f"[TikiShop] API cursor={cursor}: lay {len(products)} san pham (has_more={has_more})",
+            "info",
+        )
+        return products, has_more
+    except Exception as e:
+        crawlflow.log(f"[TikiShop] Loi goi API tai cursor={cursor}: {e}", "error")
+        return [], False
+
+
+def _extract_tiki_product_from_api_item(item):
+    """Chuyen doi mot item tu Tiki API sang dinh dang san pham cua CrawlFlow."""
+    if not isinstance(item, dict):
+        return None
+    url_path = item.get("url_path") or item.get("url") or ""
+    if not url_path:
+        return None
+    if not url_path.startswith("http"):
+        full_url = urllib.parse.urljoin(TIKI_ORIGIN + "/", url_path.lstrip("/"))
+    else:
+        full_url = url_path
+    pid = item.get("id") or item.get("product_id") or ""
+    name = (item.get("name") or item.get("title") or "").strip()
+    price = _safe_float(item.get("price"), 0)
+    old_price = _safe_float(item.get("list_price") or item.get("original_price"), 0)
+    discount = _safe_float(item.get("discount"), 0)
+    discount_rate = _safe_int(item.get("discount_rate"), 0)
+    sku = str(item.get("sku") or "").strip()
+    image = item.get("thumbnail_url") or item.get("image") or ""
+    images = []
+    for img in (item.get("images") or []):
+        if isinstance(img, dict):
+            u = img.get("large_url") or img.get("thumbnail_url") or ""
+            if u:
+                images.append(u)
+    if not image and images:
+        image = images[0]
+    brand = item.get("brand") or {}
+    brand_name = (brand.get("name") or "").strip() if isinstance(brand, dict) else ""
+    seller = item.get("current_seller") or item.get("seller") or {}
+    seller_name = (seller.get("name") or "").strip() if isinstance(seller, dict) else ""
+    seller_id_api = seller.get("id") if isinstance(seller, dict) else ""
+    stock_item = item.get("stock_item") or {}
+    stock_qty = stock_item.get("qty") if isinstance(stock_item, dict) else None
+    stock_quantity = str(stock_qty) if stock_qty is not None else ""
+    review_count = str(item.get("review_count") or "").strip()
+    rating_average = str(item.get("rating_average") or "").strip()
+    availability = _tiki_status(item.get("inventory_status") or "")
+    category = _parse_category_from_breadcrumbs(item.get("breadcrumbs"), exclude_leaf=name)
+    specs = _parse_specs_from_next_data(item)
+    return {
+        "url": full_url,
+        "name": name,
+        "price": price,
+        "old_price": old_price,
+        "discount": discount,
+        "discount_rate": discount_rate,
+        "image": image,
+        "images": images,
+        "sku": sku,
+        "description": (item.get("description") or "").strip(),
+        "specs": specs,
+        "category": category,
+        "availability": availability,
+        "stock": stock_quantity,
+        "stock_quantity": stock_quantity,
+        "seller_name": seller_name,
+        "seller_id": str(seller_id_api or ""),
+        "brand_name": brand_name,
+        "brand_id": str(item.get("brand_id") or ""),
+        "review_count": review_count,
+        "rating_average": rating_average,
+        "quantity_sold": str(item.get("quantity_sold") or ""),
+        "crawled_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+        "product_id": str(pid),
+    }
+
+
 # ── Parser __NEXT_DATA__ cua tiki (Next.js SSR) ─────────────────────────
 def _extract_next_data(html):
     """Parse JSON trong script __NEXT_DATA__ cua trang tiki.vn."""
@@ -593,27 +884,22 @@ def register_preprocessors():
 
 
 def preprocess_data(data_json):
-    """Lay URL san pham tu trang listing tiki.vn (phan trang bang cursor)
+    """Lay URL san pham tu Tiki API (phan trang bang cursor)
     va luu vao DB NGAY khi tim thay (de progress bar cap nhat realtime).
 
-    Khac voi truoc day (tra ve 1 loat 'listing_url' de Rust fetch sau), o day
-    plugin tu fetch tung trang, trich product URL va goi crawlflow.save_raw_items
-    luu tung luot vao DB. UI ('items_pending') se tang len tung buoc thay vi
-    chi nhay 1 lan sau khi xong het.
+    Dung API: GET https://api.tiki.vn/seller-store/v2/collections/{cid}/products
+    Params: seller_id, cursor, category, limit
 
     Tra ve [] de bao cho Rust rang item da duoc luu truc tiep vao DB
     (Rust se skip Stage B trich URL trung lap).
     """
     payload = json.loads(data_json) if isinstance(data_json, str) else data_json
-    html = payload.get("raw_data", "")
     source_url = payload.get("source_url", DEFAULT_SHOP_URL)
     project_id = payload.get("project_id", "")
     db_path = payload.get("db_path", "")
     config = payload.get("config", {}) or {}
-    refresh_strategy = payload.get("refresh_strategy", "refresh")
+    refresh_strategy = "refresh"  # Force full crawl, ignore DB saved strategy
 
-    # Skip listing crawl for update_only — existing items in DB are sufficient.
-    # Only refresh / refresh_update need to re-crawl listing pages.
     if refresh_strategy == "update_only":
         crawlflow.log("[TikiShop][preprocess] update_only — skip listing crawl", "info")
         return json.dumps([])
@@ -622,19 +908,15 @@ def preprocess_data(data_json):
         _cfg_get(config, "shop_url", "shopUrl") or source_url
     )
 
-    # Chon kenh fetch: mac dinh dung Chrome (toan bo plugin).
     client_type = (_cfg_get(config, "client_type", "clientType") or "chrome").strip().lower()
     if client_type not in ("reqwest", "chrome", "cdp"):
         client_type = "chrome"
     headless = bool(_cfg_get(config, "headless"))
 
-    # Pagination: tiki phan trang bang cursor (0, 25, 50, ...).
-    # max_pages = 0 hoac None => unlimited.
     max_pages = int((_cfg_get(config, "max_pages") or 0) or 0)
     if max_pages < 1:
-        max_pages = 0  # 0 = unlimited
+        max_pages = 0
 
-    # Cac page da hoan thanh (tu cycle truoc) se duoc skip khi resume.
     done_pages = set()
     if project_id:
         try:
@@ -642,63 +924,89 @@ def preprocess_data(data_json):
         except Exception:
             done_pages = set()
 
+    # Trich category_id tu URL de loc danh muc tren API.
+    parsed = urllib.parse.urlparse(shop_url)
+    qd = urllib.parse.parse_qs(parsed.query)
+    category_id = qd.get("category_id", [qd.get("category", ["0"])[0]])[0]
+    # Tiki Trading dung collection_id = 5
+    collection_id = "5"
+    crawlflow.log(
+        f"[TikiShop][preprocess] category_id={category_id}, collection_id={collection_id}",
+        "info",
+    )
+
+    # Chrome init 1 lan: visit shop (HTML -> seller_id) + API base (cookies).
+    # Cac request API sau nay dung reqwest (Python) khong chua Chrome.
+    _init_tiki_session(shop_url, collection_id, category_id)
+
+    seller_id = _TIKI_SELLER_ID or "1"
+    crawlflow.log(f"[TikiShop][preprocess] seller_id={seller_id} (tu shop HTML)", "info")
+
     total_saved = 0
     page_num = 1
     cursor = 0
+    limit = DEFAULT_PAGE_SIZE
     delay_ms = int((_cfg_get(config, "delay_ms") or 1000) or 1000)
     if delay_ms < 0:
         delay_ms = 0
 
     while True:
         if max_pages and page_num > max_pages:
+            crawlflow.log(f"[TikiShop][preprocess] Da du max_pages={max_pages}", "info")
             break
-        page_url = _tiki_listing_url(shop_url, cursor)
 
         if page_num in done_pages:
             crawlflow.log(
                 f"[TikiShop][preprocess] Bo qua page {page_num} (da done, resume)",
                 "info",
             )
-            cursor += PAGE_STEP
+            cursor += limit
             page_num += 1
             continue
 
         crawlflow.log(
-            f"[TikiShop][preprocess] Fetch listing page {page_num}: {page_url}",
+            f"[TikiShop][preprocess] API page {page_num}: cursor={cursor}, category={category_id}",
             "info",
         )
 
-        listing_html = ""
-        if page_num == 1 and html:
-            # Dung HTML da fetch san tu Stage A (khong fetch lai trang dau).
-            listing_html = html
-        else:
-            try:
-                raw = crawlflow.fetch_url(page_url, None, client_type, headless)
-                result = json.loads(raw) if isinstance(raw, str) else raw
-                listing_html = result.get("body", "") if isinstance(result, dict) else ""
-            except Exception as e:
-                crawlflow.log(
-                    f"[TikiShop][preprocess] Loi fetch page {page_num}: {e}", "error"
-                )
-                break
-
-        if not listing_html:
+        try:
+            api_products, has_more = _tiki_api_products(
+                seller_id, collection_id, category_id, cursor, limit,
+                client_type, headless,
+            )
+        except Exception as e:
             crawlflow.log(
-                f"[TikiShop][preprocess] Listing page {page_num} rong", "warn"
+                f"[TikiShop][preprocess] Loi API page {page_num}: {e}", "error"
             )
             break
 
-        product_urls = _extract_tiki_listing_links(listing_html, page_url)
+        if not api_products:
+            crawlflow.log(
+                f"[TikiShop][preprocess] Khong con san pham, dung tai page {page_num}",
+                "info",
+            )
+            break
+
+        # Chuyen doi cac item API thanh URL san pham va luu vao DB.
+        page_urls = []
+        page_prods = []
+        for item in api_products:
+            prod = _extract_tiki_product_from_api_item(item)
+            if not prod:
+                continue
+            page_prods.append(prod)
+            p_url = prod.get("url", "")
+            if p_url:
+                page_urls.append(p_url)
+
         crawlflow.log(
-            f"[TikiShop][preprocess] Tim thay {len(product_urls)} product URL o trang {page_num}",
+            f"[TikiShop][preprocess] Tim thay {len(page_urls)} product URL o page {page_num}",
             "info",
         )
 
-        # Luu tung luot product URL vao DB NGAY de UI cap nhat realtime.
-        if product_urls and project_id and db_path:
+        if page_urls and project_id and db_path:
             raw_items = []
-            for p_url in product_urls:
+            for p_url in page_urls:
                 raw_items.append({
                     "source_url": p_url,
                     "item_type": "url",
@@ -717,23 +1025,43 @@ def preprocess_data(data_json):
                     f"[TikiShop][preprocess] Loi save_raw_items: {e}", "warn"
                 )
 
-        # Danh dau page done de resume.
+        # Ghi page vao Excel NGAY (append + dedup), khong phu thuoc export cuoi.
+        if page_prods:
+            try:
+                excel_path, csv_path, dedup_path = _resolve_excel_paths(config, shop_url)
+                seen_ids = _load_seen_ids(dedup_path)
+                _append_products_to_excel(
+                    page_prods, excel_path, csv_path, dedup_path, seen_ids,
+                    label=page_num,
+                )
+            except Exception as e:
+                crawlflow.log(
+                    f"[TikiShop][preprocess] Loi ghi Excel page {page_num}: {e}", "warn"
+                )
+
         if project_id:
             try:
-                crawlflow.mark_page_done(project_id, page_url, page_num, len(product_urls))
+                crawlflow.mark_page_done(project_id, shop_url, page_num, len(page_urls))
             except Exception:
                 pass
 
-        # Tiki moi trang toi da 25 san pham. Neu it hon => het phan trang.
-        if len(product_urls) < DEFAULT_PAGE_SIZE:
+        # Neu it hon limit => da het san pham.
+        if len(api_products) < limit:
             crawlflow.log(
-                f"[TikiShop][preprocess] Het phan trang tai trang {page_num} "
-                f"(chi {len(product_urls)}/{DEFAULT_PAGE_SIZE})",
+                f"[TikiShop][preprocess] Het phan trang tai page {page_num} "
+                f"(chi {len(api_products)}/{limit})",
                 "info",
             )
             break
 
-        cursor += PAGE_STEP
+        if not has_more:
+            crawlflow.log(
+                f"[TikiShop][preprocess] API bao khong con trang tiep theo tai page {page_num}",
+                "info",
+            )
+            break
+
+        cursor += limit
         page_num += 1
         if delay_ms > 0:
             time.sleep(delay_ms / 1000.0)
@@ -892,6 +1220,152 @@ def _upgrade_tiki_images(value):
             return " ".join(upgraded)
         return upgraded[0] if upgraded else ""
     return value
+
+
+# ── Ghi Excel theo page (append ngay khi page hoan thanh) ───────────────
+
+_TIKI_EXPORT_HEADERS = [
+    "STT", "Giá bìa", "Giá bán", "Giảm giá", "Phần trăm", "Tồn kho",
+    "Tình trạng", "Thương hiệu", "Tên sản phẩm", "Danh mục",
+    "Người bán", "Số lượng review", "SKU", "URL"
+]
+
+
+def _resolve_excel_paths(config, shop_url, fallback_name="tiki_shop"):
+    """Xu ly duong dan Excel/CSV/dedup cung export_data.
+
+    Uu tien config.output_dir/outputDir/export_dir, nen Downloads.
+    Ten file uu tien projectName, sau do cuoi URL.
+    """
+    output_dir = (
+        config.get("output_dir")
+        or config.get("outputDir")
+        or config.get("export_dir")
+    )
+    if not output_dir:
+        output_dir = os.path.join(os.path.expanduser("~"), "Downloads")
+    os.makedirs(output_dir, exist_ok=True)
+
+    project_name = config.get("projectName") or config.get("project_name") or ""
+    if project_name:
+        shop_name = project_name
+    elif shop_url:
+        parts = shop_url.rstrip("/").split("/")
+        shop_name = parts[-1] if parts else fallback_name
+    else:
+        shop_name = fallback_name
+    shop_name = shop_name.replace("?", "_").replace("&", "_").replace("/", "_").replace("\\", "_")
+
+    excel_path = os.path.join(output_dir, f"{shop_name}_products.xlsx")
+    csv_path = os.path.join(output_dir, f"{shop_name}_products.csv")
+    dedup_path = os.path.join(output_dir, f".{shop_name}_dedup.json")
+    return excel_path, csv_path, dedup_path
+
+
+def _load_seen_ids(dedup_path):
+    """Doc danh sach URL/SKU da ghi truoc do (de append khong trung)."""
+    seen_ids = set()
+    if os.path.exists(dedup_path):
+        try:
+            seen_ids = set(json.loads(crawlflow.read_file(dedup_path)))
+        except Exception as e:
+            crawlflow.log(f"[TikiShop] Loi doc dedup file: {e}", "warn")
+            seen_ids = set()
+    return seen_ids
+
+
+def _save_seen_ids(dedup_path, seen_ids):
+    try:
+        crawlflow.save_file(dedup_path, json.dumps(list(seen_ids), ensure_ascii=False))
+    except Exception as e:
+        crawlflow.log(f"[TikiShop] Loi ghi dedup file: {e}", "warn")
+
+
+def _build_export_row(item, row_number):
+    """Sao chep product tu API/dulieu parse ra 1 dong Excel (cung dung cho export va ghi theo page)."""
+    specs = item.get("specs", {})
+    return [
+        row_number,
+        item.get("old_price", 0),
+        item.get("price", 0),
+        item.get("discount", 0),
+        item.get("discount_rate", 0),
+        item.get("stock_quantity") or item.get("stock", ""),
+        item.get("availability", ""),
+        _spec_value(specs, "Thương hiệu") or item.get("brand_name", ""),
+        item.get("name") or item.get("product_name", ""),
+        _clean_category(item.get("category", "")),
+        item.get("seller_name", ""),
+        item.get("review_count", ""),
+        item.get("sku", ""),
+        item.get("url", ""),
+    ]
+
+
+def _append_products_to_excel(products, excel_path, csv_path, dedup_path, seen_ids, label=None):
+    """Append products vao Excel (hoac CSV) vao luc thoi, skip URL/SKU da co.
+
+    Goi sau tung page de file co du lieu ngay, khong phu thuoc export cuoi.
+    Tra ve so dong moi da them.
+    """
+    new_items = []
+    batch_keys = set()
+    for item in products:
+        key = item.get("url") or item.get("sku") or ""
+        if key and (key in seen_ids or key in batch_keys):
+            continue
+        if key:
+            batch_keys.add(key)
+        new_items.append(item)
+
+    if not new_items:
+        return 0
+
+    try:
+        from openpyxl import Workbook, load_workbook
+        has_openpyxl = True
+    except ImportError:
+        has_openpyxl = False
+
+    suffix = f" (page {label})" if label is not None else ""
+    if has_openpyxl:
+        try:
+            wb = load_workbook(excel_path)
+            ws = wb.active
+        except Exception:
+            wb = Workbook()
+            ws = wb.active
+            ws.title = "San pham"
+            ws.append(_TIKI_EXPORT_HEADERS)
+        next_row = ws.max_row
+        for item in new_items:
+            ws.append(_build_export_row(item, next_row))
+            next_row += 1
+        wb.save(excel_path)
+        count = len(new_items)
+        crawlflow.log(f"[TikiShop] Append {count} san pham vao Excel{suffix}: {excel_path}", "info")
+    else:
+        import csv
+        mode = "a" if os.path.exists(csv_path) else "w"
+        has_header = mode == "w"
+        existing_count = 0
+        if mode == "a":
+            with open(csv_path, "r", encoding="utf-8-sig") as f:
+                existing_count = sum(1 for _ in f) - 1
+        with open(csv_path, mode, newline="", encoding="utf-8-sig") as f:
+            writer = csv.writer(f)
+            if has_header:
+                writer.writerow(_TIKI_EXPORT_HEADERS)
+            count = existing_count
+            for item in new_items:
+                writer.writerow(_build_export_row(item, count + 1))
+                count += 1
+        crawlflow.log(f"[TikiShop] Append {count} san pham vao CSV{suffix}: {csv_path}", "info")
+
+    if batch_keys:
+        seen_ids.update(batch_keys)
+    _save_seen_ids(dedup_path, seen_ids)
+    return count
 
 
 # ── Reusable "library" filter, registered with the backend ───────────────
@@ -1279,33 +1753,52 @@ def on_load(config=None):
         crawlflow.log(f"[TikiShop] register_filter failed: {e}", "warn")
 
 
-def _crawl_all_products(shop_url, max_pages, delay_ms, client_type=None, headless=None, project_id=None, db_path=None, refresh_strategy="refresh", update_method="check_first_page_until_duplicate"):
-    """Tu crawl toan bo san pham cua shop/category tiki.vn (phan trang cursor + parse).
+def _crawl_all_products(shop_url, max_pages, delay_ms, client_type=None, headless=None, project_id=None, db_path=None, refresh_strategy="refresh", update_method="check_first_page_until_duplicate", config=None):
+    """Tu crawl toan bo san pham cua shop/category tiki.vn qua Tiki API.
 
-    refresh_strategy:
-        'refresh'           — crawl lai hoan toan tu trang 1
-        'refresh_update'    — crawl lai hoan toan (pipeline skip re-process)
-        'update_only'       — chi quet data moi, dung theo update_method
-    update_method (cho update_only):
-        'check_first_page_until_duplicate' — quet tu trang 1, dung khi het san pham
-        'check_last_page'                  — quet tu trang cuoi cung, dung khi het san pham
+    Dung API: GET https://api.tiki.vn/seller-store/v2/collections/{cid}/products
+    Params: seller_id, cursor, category, limit
+
+    Flow:
+      1. Chrome visit shop page -> lay seller_id + cookies
+      2. Chrome visit API base -> set cookies cho api.tiki.vn
+      3. Extract cookies tu Chrome session
+      4. Close Chrome
+      5. Dung reqwest + cookies de goi API cac trang tiep theo
+
+    Moi page xong se duoc ghi vao Excel ngay (append + dedup), khong phu thuoc
+    export cuoi. Products duoc tong lap ve cho fetch_data tra ve.
     """
-    def _fetch(url):
-        # Goi Python SDK fetch_url voi kem client_type de chon kenh reqwest/chrome.
-        return crawlflow.fetch_url(url, None, client_type, headless)
-
+    # --- Buoc 1-3: Chrome init va lay cookies ---
     base_listing_url = _tiki_shop_url(shop_url)
     crawlflow.log(
-        f"[TikiShop] Listing base={base_listing_url} | client={client_type}", "info"
+        f"[TikiShop] Listing base={base_listing_url}", "info"
     )
 
+    # Trich category_id tu URL de loc danh muc tren API.
+    parsed = urllib.parse.urlparse(base_listing_url)
+    qd = urllib.parse.parse_qs(parsed.query)
+    category_id = qd.get("category_id", [qd.get("category", ["0"])[0]])[0]
+    # Tiki Trading dung collection_id = 5 (xem curl example: collections/5/products)
+    collection_id = "5"
+    crawlflow.log(
+        f"[TikiShop] category_id={category_id}, collection_id={collection_id}", "info"
+    )
+
+    # Chrome init 1 lan: visit shop (lay HTML -> seller_id) + API base (lay cookies).
+    # seller_id va cookies duoc lay tu dong, khong can Chrome cho nua.
+    _init_tiki_session(base_listing_url, collection_id, category_id)
+
+    seller_id = _TIKI_SELLER_ID or "1"
+    crawlflow.log(f"[TikiShop] seller_id={seller_id} (tu shop HTML)", "info")
+
+    # --- Buoc 5: Dung reqwest voi cookies (Chrome init da set session) ---
     products = []
     seen_urls = set()
     page_num = 1
     cursor = 0
+    limit = DEFAULT_PAGE_SIZE
 
-    # Cac page da hoan thanh o chu ky crawl truoc (luu trong bang crawl_pages)
-    # se duoc bo qua de ho tro resume khi service bi dung dot ngot.
     done_pages = set()
     if project_id:
         try:
@@ -1314,120 +1807,113 @@ def _crawl_all_products(shop_url, max_pages, delay_ms, client_type=None, headles
             done_pages = set()
 
     while True:
-        page_url = _tiki_listing_url(base_listing_url, cursor)
+        if max_pages and page_num > max_pages:
+            crawlflow.log(f"[TikiShop] Da du max_pages={max_pages}", "info")
+            break
+
         if page_num in done_pages:
             crawlflow.log(f"[TikiShop] Bo qua page {page_num} (da done, resume)", "info")
-            cursor += PAGE_STEP
+            cursor += limit
             page_num += 1
-            if max_pages and page_num > max_pages:
-                break
             continue
-        crawlflow.log(f"[TikiShop] Listing page {page_num}: {page_url}", "info")
 
-        try:
-            raw = _fetch(page_url)
-            listing_result = json.loads(raw) if isinstance(raw, str) else raw
-        except Exception as e:
-            crawlflow.log(f"[TikiShop] Loi fetch listing page {page_num}: {e}", "error")
-            break
-
-        listing_html = listing_result.get("body", "") if isinstance(listing_result, dict) else ""
-        if not listing_html:
-            crawlflow.log(f"[TikiShop] Listing page {page_num} rong", "warn")
-            break
-
-        # Trich product URLs tu listing HTML.
-        product_urls = _extract_tiki_listing_links(listing_html, page_url)
         crawlflow.log(
-            f"[TikiShop] Tim thay {len(product_urls)} product URL o trang {page_num}",
+            f"[TikiShop] API page {page_num}: cursor={cursor}, category={category_id}",
             "info",
         )
 
-        # Neu khong tim thay URL nao => het san pham
-        if not product_urls and refresh_strategy != "refresh":
-            crawlflow.log(f"[TikiShop] Khong con san pham, dung tai trang {page_num}", "info")
+        try:
+            api_products, has_more = _tiki_api_products(
+                seller_id, collection_id, category_id, cursor, limit,
+                "reqwest", headless,
+            )
+        except Exception as e:
+            crawlflow.log(f"[TikiShop] Loi API page {page_num}: {e}", "error")
             break
 
-        # Luu tung luot product URL vao DB NGAY de progress bar (pending)
-        # cap nhat realtime thay vi chi nhay 1 lan sau khi xong het.
+        if not api_products:
+            crawlflow.log(f"[TikiShop] Khong con san pham, dung tai page {page_num}", "info")
+            break
+
+        # Chuyen doi cac item API thanh dinh dang san pham
+        page_products = []
+        for item in api_products:
+            prod = _extract_tiki_product_from_api_item(item)
+            if not prod:
+                continue
+            p_url = prod.get("url", "")
+            if p_url in seen_urls:
+                crawlflow.log(f"[TikiShop] Bo qua URL trung lap: {p_url}", "debug")
+                continue
+            seen_urls.add(p_url)
+            page_products.append(prod)
+
+        # Ghi page vao Excel NGAY (append + dedup) de file co du lieu truoc
+        # khi crawl hoan thanh / export cuoi chay.
+        if page_products:
+            try:
+                excel_path, csv_path, dedup_path = _resolve_excel_paths(
+                    config or {}, base_listing_url
+                )
+                seen_ids = _load_seen_ids(dedup_path)
+                _append_products_to_excel(
+                    page_products, excel_path, csv_path, dedup_path, seen_ids,
+                    label=page_num,
+                )
+            except Exception as e:
+                crawlflow.log(
+                    f"[TikiShop] Loi ghi Excel page {page_num}: {e}", "warn"
+                )
+
+        products.extend(page_products)
+
+        # Luu tung luot product URL vao DB NGAY de progress bar cap nhat realtime.
         saved = 0
-        if product_urls and project_id and db_path:
+        if page_products and project_id and db_path:
             raw_items = []
-            for p_url in product_urls:
+            for p in page_products:
                 raw_items.append({
-                    "source_url": p_url,
+                    "source_url": p.get("url", ""),
                     "item_type": "url",
-                    "item_hash": hashlib.sha256(p_url.encode("utf-8")).hexdigest(),
+                    "item_hash": hashlib.sha256(p.get("url", "").encode("utf-8")).hexdigest(),
                 })
             try:
                 res = json.loads(crawlflow.save_raw_items(project_id, db_path, json.dumps(raw_items)))
                 saved = int(res.get("inserted", 0))
                 crawlflow.log(
-                    f"[TikiShop] Da luu {saved} URL moi vao DB (trang {page_num})",
+                    f"[TikiShop] Da luu {saved} URL moi vao DB (page {page_num})",
                     "info",
                 )
             except Exception as e:
                 crawlflow.log(f"[TikiShop] Loi save_raw_items: {e}", "warn")
 
-        # update_only: chi dung khi trang trong khong co product URL nao.
-        # Khong dung khi saved==0 vi san pham moi co o trang sau.
-        if refresh_strategy == "update_only" and not product_urls:
-            crawlflow.log(f"[TikiShop] Trang {page_num} trong, dung phan trang", "info")
-            break
-
-        # Danh dau page nay da hoan thanh de ho tro resume.
         if project_id:
             try:
-                crawlflow.mark_page_done(project_id, page_url, page_num, len(product_urls))
+                crawlflow.mark_page_done(project_id, base_listing_url, page_num, len(page_products))
             except Exception as e:
                 crawlflow.log(f"[TikiShop] mark_page_done loi: {e}", "warn")
 
-        for p_url in product_urls:
-            if p_url in seen_urls:
-                crawlflow.log(f"[TikiShop] Bo qua URL trung lap: {p_url}", "debug")
-                continue
-            seen_urls.add(p_url)
-            crawlflow.log(f"[TikiShop] Fetch product ({len(seen_urls)}/{len(product_urls)} trang {page_num}): {p_url}", "info")
-            t0 = time.time()
-            try:
-                praw = _fetch(p_url)
-                pres = json.loads(praw) if isinstance(praw, str) else praw
-                phtml = pres.get("body", "") if isinstance(pres, dict) else ""
-                elapsed_ms = int((time.time() - t0) * 1000)
-                if phtml:
-                    prod = _parse_product_from_html(phtml, p_url)
-                    products.append(prod)
-                    name = prod.get("name") or prod.get("title") or "(khong ten)"
-                    price = prod.get("price") or prod.get("current_price") or ""
-                    crawlflow.log(
-                        f"[TikiShop] OK {elapsed_ms}ms — \"{name}\"" + (f" | gia: {price}" if price else "") + f" | {p_url}",
-                        "info",
-                    )
-                else:
-                    crawlflow.log(f"[TikiShop] Canh bao: HTML rong sau {elapsed_ms}ms — {p_url}", "warn")
-            except Exception as e:
-                elapsed_ms = int((time.time() - t0) * 1000)
-                crawlflow.log(f"[TikiShop] Loi fetch product sau {elapsed_ms}ms — {p_url} — {e}", "warn")
-
-        # Tiep tuc phan trang: tiki tra ve 25 san pham / page, neu it hon
-        # la da het san pham.
-        if max_pages and page_num >= max_pages:
-            crawlflow.log(f"[TikiShop] Da du max_pages={max_pages}", "info")
-            break
-
-        if len(product_urls) < DEFAULT_PAGE_SIZE:
+        if len(api_products) < limit:
             crawlflow.log(
-                f"[TikiShop] Het phan trang tai trang {page_num} "
-                f"(chi {len(product_urls)}/{DEFAULT_PAGE_SIZE})",
+                f"[TikiShop] Het phan trang tai page {page_num} "
+                f"(chi {len(api_products)}/{limit})",
                 "info",
             )
             break
 
-        cursor += PAGE_STEP
+        if not has_more:
+            crawlflow.log(f"[TikiShop] API bao khong con trang tiep theo tai page {page_num}", "info")
+            break
+
+        cursor += limit
         page_num += 1
         if delay_ms > 0:
             time.sleep(delay_ms / 1000.0)
 
+    crawlflow.log(
+        f"[TikiShop] Hoan tat crawl: {len(products)} san pham (tu {len(seen_urls)} URL)",
+        "info",
+    )
     return products
 
 
@@ -1435,10 +1921,11 @@ def fetch_data(config_json):
     """Crawl toan bo san pham cua shop/category tiki.vn va tra ve truc tiep
     N item 'product'.
 
-    Plugin tu quyet dinh toan bo logic: phan trang listing (cursor), trich
-    product URL, parse chi tiet. Rust chi can gom cac item nay vao raw_items
-    (item_type='url') de worker + exporter xu ly tiep.
-
+Plugin tu quyet dinh toan bo logic: phan trang listing (cursor), trich
+    product URL, parse chi tiet tu API. Rust chi can gom cac item nay vao
+    raw_items (item_type='product') de worker + exporter xu ly tiep; worker
+    dung du lieu da parse, khong fetch lai tung trang san pham.
+   
     Config:
         shop_url (str, bat buoc): URL cua shop/category (vd:
             https://tiki.vn/cua-hang/tiki-trading?t=product&cid=120473&cursor=0&category_id=316&parent_id=8322)
@@ -1475,27 +1962,44 @@ def fetch_data(config_json):
         "info",
     )
 
-    refresh_strategy = config.get("refresh_strategy") or "refresh"
+    refresh_strategy = "refresh"  # Force full crawl, ignore DB saved strategy
     update_method = config.get("update_method") or "check_first_page_until_duplicate"
     crawlflow.log(
-        f"[TikiShop][fetch_data] refresh_strategy={refresh_strategy}, update_method={update_method}",
+        f"[TikiShop][fetch_data] refresh_strategy={refresh_strategy} (forced), update_method={update_method}",
         "info",
     )
 
-    products = _crawl_all_products(shop_url, max_pages, delay_ms, client_type, headless, config.get("project_id"), config.get("db_path"), refresh_strategy, update_method)
+    products = _crawl_all_products(
+        shop_url, max_pages, delay_ms, client_type, headless,
+        config.get("project_id"), config.get("db_path"), refresh_strategy, update_method,
+        config=config,
+    )
 
-    # Dung dinh dang item ma Rust/worker hieu: item_type='url'.
+    # Dung dinh dang item ma Rust/worker hieu: item_type='product' voi
+    # cac field da trich xuat tu API. Worker se unwrap JSON nay truc tiep,
+    # khong fetch lai tung trang san pham bang Chrome.
     items = []
     for p in products:
         item_url = p.get("url", "")
-        raw_html = p.pop("raw_html", "")
-        items.append({
+        item_hash = (
+            hashlib.sha256(item_url.encode("utf-8")).hexdigest()
+            if item_url
+            else hashlib.sha256(json.dumps(p, ensure_ascii=False).encode("utf-8")).hexdigest()
+        )
+        item = {
             "source_url": item_url,
-            "item_type": "url",
-            "item_hash": hashlib.sha256(item_url.encode("utf-8")).hexdigest() if item_url else hashlib.sha256(json.dumps(p, ensure_ascii=False).encode("utf-8")).hexdigest(),
-            "raw_content": raw_html,
+            "item_type": "product",
+            "item_hash": item_hash,
+            "url": item_url,
+            "product_name": p.get("name", ""),
+            "name": p.get("name", ""),
+            "image_url": p.get("image", ""),
             "extracted_url": item_url,
-        })
+        }
+        # Flatten toan bo field tu API (price, specs, category, seller, ...)
+        for k, v in p.items():
+            item.setdefault(k, v)
+        items.append(item)
 
     crawlflow.log(
         f"[TikiShop][fetch_data] Hoan tat: {len(items)} san pham",
@@ -1627,33 +2131,20 @@ def export_data(data_json, config_json):
         })
         return json.dumps({"file": "", "count": 0, "new": 0, "skipped": len(data)})
 
-    # ── Xuat Excel ──────────────────────────────────────────────────
+    # ── Xuat Excel (append ngay, dedup theo URL/SKU) ───────────────────────
     excel_path = os.path.join(output_dir, f"{shop_name}_products.xlsx")
     csv_path = os.path.join(output_dir, f"{shop_name}_products.csv")
 
     try:
-        from openpyxl import Workbook, load_workbook
+        from openpyxl import Workbook, load_workbook  # noqa: F401
         has_openpyxl = True
     except ImportError:
         has_openpyxl = False
 
-    if has_openpyxl:
-        count = _export_xlsx(new_products, excel_path, seen_ids)
-        crawlflow.log(f"[TikiShop] Da ghi {count} san pham vao {excel_path}", "info")
-    else:
-        count = _export_csv(new_products, csv_path)
-        crawlflow.log(f"[TikiShop] Da ghi {count} san pham vao {csv_path} (CSV)", "info")
-
-    # Luu dedup
-    for item in new_products:
-        dedup_key = item.get("url", "") or item.get("sku", "")
-        if dedup_key:
-            seen_ids.add(dedup_key)
-
-    try:
-        crawlflow.save_file(dedup_path, json.dumps(list(seen_ids), ensure_ascii=False))
-    except Exception as e:
-        crawlflow.log(f"[TikiShop] Loi ghi dedup file: {e}", "warn")
+    count = _append_products_to_excel(
+        new_products, excel_path, csv_path, dedup_path, seen_ids
+    )
+    crawlflow.log(f"[TikiShop] Da ghi {count} san pham moi vao Excel/CSV", "info")
 
     elapsed = (datetime.now() - datetime.strptime(started_at, "%Y-%m-%dT%H:%M:%S")).total_seconds() * 1000
     _update_progress(project_id, {

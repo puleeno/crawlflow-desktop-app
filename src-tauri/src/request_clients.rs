@@ -975,9 +975,31 @@ pub fn fetch_via_cdp(
     }
     debug_log!("[fetch_via_cdp] Page.enable OK");
 
+    // Set extra HTTP headers if provided (for CDP path)
+    if let Some(headers) = &profile.headers {
+        if !headers.is_empty() {
+            let headers_map: serde_json::Map<String, serde_json::Value> = headers
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                .collect();
+            let headers_msg = serde_json::json!({
+                "id": 2,
+                "method": "Network.setExtraHTTPHeaders",
+                "params": {
+                    "headers": headers_map
+                }
+            });
+            if let Err(e) = send_cdp_msg(&mut ws, &headers_msg) {
+                log::warn!("[fetch_via_cdp] Network.setExtraHTTPHeaders failed: {}", e);
+            } else {
+                debug_log!("[fetch_via_cdp] Network.setExtraHTTPHeaders OK: {} headers", headers.len());
+            }
+        }
+    }
+
     debug_log!("[fetch_via_cdp] Navigating to URL via CDP...");
     let nav_msg = serde_json::json!({
-        "id": 2,
+        "id": 3,
         "method": "Page.navigate",
         "params": {
             "url": url
@@ -1181,6 +1203,97 @@ pub fn close_chrome_session(session: &ChromeSession) {
     );
     kill_chrome_process(session.pid);
     debug_log!("[close_chrome] Force kill done");
+}
+
+/// Get all cookies from Chrome via CDP Network.getAllCookies on a page target.
+pub fn get_chrome_cookies(session: &ChromeSession) -> Result<Vec<serde_json::Value>, String> {
+    let page_info = create_cdp_page(session.debug_port, "about:blank")
+        .map_err(|e| format!("[get_chrome_cookies] create page failed: {}", e))?;
+    let page_ws_url = page_info["webSocketDebuggerUrl"]
+        .as_str()
+        .ok_or_else(|| "[get_chrome_cookies] no page ws url".to_string())?;
+    let (mut ws, _) = tungstenite::connect(page_ws_url)
+        .map_err(|e| format!("[get_chrome_cookies] WS connect failed: {}", e))?;
+
+    // Navigate to a real site so the page target has the browser cookie jar populated
+    // (a fresh about:blank can return an empty/partitioned cookie jar).
+    let nav = send_cdp_msg(&mut ws, &serde_json::json!({
+        "id": 3,
+        "method": "Page.navigate",
+        "params": { "url": "https://tiki.vn/" }
+    }))?;
+    if nav.get("error").is_some() {
+        return Err(format!("[get_chrome_cookies] navigate failed: {}", nav["error"]));
+    }
+    std::thread::sleep(Duration::from_secs(3));
+
+    // Enable Network domain
+    send_cdp_msg(&mut ws, &serde_json::json!({"id": 1, "method": "Network.enable"}))?;
+    // Get all cookies
+    let resp = send_cdp_msg(&mut ws, &serde_json::json!({"id": 2, "method": "Network.getAllCookies"}))?;
+
+    let cookies = resp.get("result")
+        .and_then(|r| r.get("cookies"))
+        .and_then(|c| c.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    debug_log!("[get_chrome_cookies] Got {} cookies", cookies.len());
+    Ok(cookies)
+}
+
+/// Visit a list of URLs with Chrome (to set cookies/session), then extract all cookies.
+/// Returns cookies as JSON array (same format as Network.getAllCookies).
+pub fn init_chrome_cookies(urls: &[String]) -> Result<Vec<serde_json::Value>, String> {
+    let profile = ClientProfile {
+        client_type: "chrome".into(),
+        headless: Some(true),
+        profile_dir: None,
+        headers: None,
+        ..Default::default()
+    };
+    let session = ensure_chrome_alive(&profile, urls.first().map(|s| s.as_str()).unwrap_or("https://tiki.vn"))?;
+
+    // Visit each URL to set cookies
+    for url in urls {
+        debug_log!("[init_chrome_cookies] Visiting: {}", url);
+        let (result, _session) = fetch_via_cdp(url, &profile, None, None, None);
+        if let Some(err) = result.error.as_deref() {
+            log::warn!("[init_chrome_cookies] Visit failed for {}: {}", url, err);
+        }
+    }
+
+    // Extract cookies
+    let cookies = get_chrome_cookies(&session)?;
+    Ok(cookies)
+}
+
+/// One-shot Chrome init for Tiki: visit the shop page (capturing HTML for
+/// seller_id detection) and the API base (to set api.tiki.vn cookies), then
+/// extract all cookies. Returns (cookies, shop_html). Opens a single Chrome
+/// session; API calls themselves stay on reqwest in Python.
+pub fn init_tiki_session_full(
+    shop_url: &str,
+    api_base_url: &str,
+) -> Result<(Vec<serde_json::Value>, String), String> {
+    let profile = ClientProfile {
+        client_type: "chrome".into(),
+        headless: Some(true),
+        profile_dir: None,
+        headers: None,
+        ..Default::default()
+    };
+    // Shop page first (captures HTML for seller_id)
+    let (shop_result, session) = fetch_via_cdp(shop_url, &profile, None, None, None);
+    let shop_html = shop_result.html.unwrap_or_default();
+    // API base to set cookies on api.tiki.vn (best-effort; cookies still usable if this fails)
+    let (api_result, _api_session) = fetch_via_cdp(api_base_url, &profile, None, None, None);
+    if let Some(err) = api_result.error.as_deref() {
+        log::warn!("[init_tiki_session_full] API base visit failed (non-fatal): {}", err);
+    }
+    let session = session.ok_or_else(|| "[init_tiki_session_full] no chrome session".to_string())?;
+    let cookies = get_chrome_cookies(&session)?;
+    Ok((cookies, shop_html))
 }
 
 fn simple_hash(s: &str) -> String {

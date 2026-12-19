@@ -696,6 +696,9 @@ fn create_crawlflow_api<'py>(py: Python<'py>, plugin_id: &str) -> PyResult<Bound
     let module = PyModule::new(py, "crawlflow")?;
 
     module.add_function(wrap_pyfunction!(py_fetch_url, py)?)?;
+    module.add_function(wrap_pyfunction!(py_get_chrome_cookies, py)?)?;
+    module.add_function(wrap_pyfunction!(py_init_tiki_session, py)?)?;
+    module.add_function(wrap_pyfunction!(py_init_tiki_session_full, py)?)?;
     module.add_function(wrap_pyfunction!(py_log, py)?)?;
     module.add_function(wrap_pyfunction!(py_extract_html, py)?)?;
     module.add_function(wrap_pyfunction!(py_save_file, py)?)?;
@@ -767,6 +770,7 @@ fn py_fetch_url(
         let profile = ClientProfile {
             client_type: "chrome".into(),
             headless: Some(headless.unwrap_or(true)),
+            headers,
             ..Default::default()
         };
         let (result, _session) = crate::request_clients::fetch_via_cdp(
@@ -837,6 +841,36 @@ fn py_fetch_url(
     .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("Thread panicked"))??;
 
     Ok(result)
+}
+
+
+#[pyfunction(name = "get_chrome_cookies", signature = (session_json))]
+fn py_get_chrome_cookies(session_json: String) -> PyResult<String> {
+    let session: crate::models::ChromeSession = serde_json::from_str(&session_json)
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+    let cookies = crate::request_clients::get_chrome_cookies(&session)
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+    serde_json::to_string(&cookies)
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction(name = "init_tiki_session", signature = (urls_json))]
+fn py_init_tiki_session(urls_json: String) -> PyResult<String> {
+    let urls: Vec<String> = serde_json::from_str(&urls_json)
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+    let cookies = crate::request_clients::init_chrome_cookies(&urls)
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+    serde_json::to_string(&cookies)
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction(name = "init_tiki_session_full", signature = (shop_url, api_base_url))]
+fn py_init_tiki_session_full(shop_url: String, api_base_url: String) -> PyResult<String> {
+    let (cookies, html) = crate::request_clients::init_tiki_session_full(&shop_url, &api_base_url)
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+    let out = serde_json::json!({"cookies": cookies, "html": html});
+    serde_json::to_string(&out)
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
 }
 
 #[pyfunction(name = "log", signature = (message, level=None))]
