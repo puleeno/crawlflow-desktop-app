@@ -67,16 +67,23 @@ export const ProjectManager: React.FC<ProjectManagerProps> = ({ onOpenProject, o
                 const { invoke } = await import('../lib/platform');
                 const infos = await invoke<ServiceInfo[]>('list_project_services_cmd');
                 if (cancelled) return;
-                // Merge: never overwrite WS-supplied progress with a SQLite snapshot.
+                // Merge: allow SQLite/Tauri snapshots to update progress. Only
+                // keep existing progress if the snapshot would regress to zero
+                // while we already have real progress.
                 setServiceInfos((prev) => {
                     const next: Record<string, ServiceInfo> = {};
                     for (const info of infos) {
                         const existing = prev[info.project_id];
+                        const existingTotal = existing?.progress?.items_total || 0;
+                        const snapshotTotal = info.progress?.items_total || 0;
+                        const keepExisting =
+                            wsProgressReceived.current.has(info.project_id) &&
+                            existing?.progress &&
+                            existingTotal > 0 &&
+                            snapshotTotal === 0;
                         next[info.project_id] = {
                             ...info,
-                            progress: wsProgressReceived.current.has(info.project_id) && existing?.progress
-                                ? existing.progress
-                                : info.progress,
+                            progress: keepExisting ? existing.progress : info.progress,
                         };
                     }
                     return next;
@@ -95,8 +102,13 @@ export const ProjectManager: React.FC<ProjectManagerProps> = ({ onOpenProject, o
                         setServiceInfos((prev) => {
                             const existing = prev[payload.project_id];
                             const newInfo = payload.info as ServiceInfo;
-                            // Never override WS-delivered progress with a Tauri/SQLite snapshot.
-                            const preserveProgress = wsProgressReceived.current.has(payload.project_id) && existing?.progress;
+                            const existingTotal = existing?.progress?.items_total || 0;
+                            const snapshotTotal = newInfo.progress?.items_total || 0;
+                            const preserveProgress =
+                                wsProgressReceived.current.has(payload.project_id) &&
+                                existing?.progress &&
+                                existingTotal > 0 &&
+                                snapshotTotal === 0;
                             return {
                                 ...prev,
                                 [payload.project_id]: {
@@ -138,19 +150,18 @@ export const ProjectManager: React.FC<ProjectManagerProps> = ({ onOpenProject, o
             const client = new ProjectWsClient(info.project_id, {
                 onProgress: (payload) => {
                     if (!payload) return;
-                    // Mark that this project has live WS progress — SQLite snapshots
-                    // must not overwrite it from here on.
+                    // Mark that this project has live WS progress.
                     wsProgressReceived.current.add(info.project_id);
                     setServiceInfos((prev) => {
                         const existing = prev[info.project_id];
                         if (!existing) return prev;
-                        // Avoid glitching: Ignore empty Ticker progress if the plugin is manually driving it
+                        // Never regress to zero: if WS sends items_total=0 but we
+                        // already have real progress (from SQLite snapshot), keep
+                        // the existing progress and only refresh the message.
                         if (
                             payload.items_total === 0 &&
-                            payload.phase === 'running' &&
-                            existing.progress?.phase === 'fetching'
+                            existing.progress?.items_total > 0
                         ) {
-                            // Only update the message from the ticker (so live logs still show)
                             return {
                                 ...prev,
                                 [info.project_id]: {
@@ -163,7 +174,6 @@ export const ProjectManager: React.FC<ProjectManagerProps> = ({ onOpenProject, o
                                 },
                             };
                         }
-
                         return {
                             ...prev,
                             [info.project_id]: {
