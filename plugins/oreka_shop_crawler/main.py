@@ -221,6 +221,7 @@ def _search_products(store_id, offset, limit, min_date=None, max_date=None):
         'minDate:$minDate, maxDate:$maxDate) { totalCount nodes { '
         'id title url priceMin priceMax orekaNo status createdAt '
         'previewSkus { price quantity discountPrice } '
+        'media { large } '
         'previewMedia { large medium } '
         'categories { id name key } '
         '} } }'
@@ -256,6 +257,7 @@ def _get_product_detail(product_id):
         'id name title url priceMin priceMax orekaNo province district status description createdAt '
         'previewMedia { large medium } previewSkus { price quantity discountPrice } '
         'skus { id price quantity skuNo } categories { id name key } '
+        'media { large medium small url } '
         '} }'
     )
     try:
@@ -340,13 +342,21 @@ def _normalize_product(node):
     elif isinstance(node.get("category"), dict) and node["category"].get("name"):
         category = str(node["category"]["name"]).strip()
 
-    # Media
+    # Media: `media` la gallery day du (10-21 anh/san pham),
+    # `previewMedia` chi la 1 anh preview. Dung media truoc, previewMedia phu.
     images = []
-    for m in node.get("previewMedia") or []:
-        if isinstance(m, dict):
-            u = m.get("large") or m.get("medium") or m.get("small") or ""
-            if u:
-                images.append(_upgrade_oreka_image(u))
+    seen_media = set()
+    for m in list(node.get("media") or []) + list(node.get("previewMedia") or []):
+        if not isinstance(m, dict):
+            continue
+        u = m.get("large") or m.get("medium") or m.get("small") or m.get("url") or ""
+        if not u:
+            continue
+        u = _upgrade_oreka_image(u)
+        if u in seen_media:
+            continue
+        seen_media.add(u)
+        images.append(u)
     image = images[0] if images else ""
 
     availability = "Còn hàng"
