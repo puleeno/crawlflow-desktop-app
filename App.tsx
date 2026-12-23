@@ -295,11 +295,14 @@ const App: React.FC = () => {
       onProgress: (payload) => {
         wsProgressReceivedRef.current = true;
         setServiceProgress((prev: any) => {
-          // Avoid glitching: Ignore empty Ticker progress if the plugin is manually driving it
+          // Never regress to zero: if WS sends items_total=0 but we already
+          // have real progress (items_total > 0), keep the existing progress
+          // and only refresh the message. This prevents the progress bar from
+          // flashing back to 0% during the URL-fetching phase when raw_items
+          // may not yet be visible to the repository summary query.
           if (
             payload.items_total === 0 &&
-            payload.phase === 'running' &&
-            prev?.phase === 'fetching'
+            prev?.items_total && prev.items_total > 0
           ) {
             return {
               ...prev,

@@ -178,7 +178,7 @@ struct ProjectRow {
     db_path: String,
 }
 
-fn get_app_data_dir() -> PathBuf {
+pub(crate) fn get_app_data_dir() -> PathBuf {
     // Mirrors Tauri v2 data directory logic. When the process is launched by
     // the Service Control Manager it runs as LocalSystem, so `dirs_next` would
     // resolve to the systemprofile — the GUI passes its own data dir via
@@ -197,6 +197,10 @@ fn master_db_path() -> PathBuf {
 
 fn project_db_path(db_filename: &str) -> PathBuf {
     get_app_data_dir().join(db_filename)
+}
+
+fn project_db_path_for(project_id: &str) -> PathBuf {
+    get_app_data_dir().join(format!("project_{}.db", project_id))
 }
 
 fn get_user_plugins_dir() -> PathBuf {
@@ -794,7 +798,7 @@ async fn run_project_loop(
     ws_hub: Arc<WsHub>,
 ) {
     let project_id = proj.id.clone();
-    let db_path = project_db_path(&proj.db_path);
+    let db_path = project_db_path_for(&project_id);
     let master_db = master_db_path();
 
     // Skip projects with empty names

@@ -30,40 +30,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::Manager;
 
-// ── Platform-specific plugin directory resolution (Strategy pattern) ──
+// ── Plugin directory resolution (consistent across all platforms) ──
 
 /// Trait for resolving the built-in Python plugins directory on a given platform.
 trait PluginDirResolver {
     fn resolve(&self, app: Option<&tauri::App>) -> Option<PathBuf>;
-}
-
-/// Common candidate generation shared across platforms.
-fn plugin_candidates_from_exe(exe_dir: &Path) -> Vec<PathBuf> {
-    let mut c = Vec::new();
-    c.push(exe_dir.join("plugins"));
-    c.push(exe_dir.join("_up_").join("plugins"));
-    // macOS bundle: exe is in Contents/MacOS/, resources in Contents/Resources/
-    if let Some(contents_dir) = exe_dir.parent() {
-        c.push(contents_dir.join("Resources").join("plugins"));
-        c.push(contents_dir.join("Resources").join("_up_").join("plugins"));
-    }
-    c
-}
-
-fn plugin_candidates_from_resources(resources_dir: &Path) -> Vec<PathBuf> {
-    let mut c = Vec::new();
-    c.push(resources_dir.join("plugins"));
-    c.push(resources_dir.join("_up_").join("plugins"));
-    c
-}
-
-fn plugin_candidates_from_app_dir(app_root: &Path) -> Vec<PathBuf> {
-    let mut c = Vec::new();
-    c.push(app_root.join("plugins"));
-    c.push(app_root.join("_up_").join("plugins"));
-    c.push(app_root.join("resources").join("plugins"));
-    c.push(app_root.join("resources").join("_up_").join("plugins"));
-    c
 }
 
 fn first_existing(label: &str, candidates: Vec<PathBuf>) -> Option<PathBuf> {
@@ -80,120 +51,81 @@ fn first_existing(label: &str, candidates: Vec<PathBuf>) -> Option<PathBuf> {
     found
 }
 
-struct WindowsPluginDirResolver;
-
-impl PluginDirResolver for WindowsPluginDirResolver {
-    fn resolve(&self, _app: Option<&tauri::App>) -> Option<PathBuf> {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(exe_dir) = exe.parent() {
-                candidates.extend(plugin_candidates_from_exe(exe_dir));
-            }
-        }
-
-        for base in [
-            dirs_next::data_local_dir(), // %LOCALAPPDATA%
-            dirs_next::data_dir(),       // %APPDATA%
-        ]
-        .into_iter()
-        .flatten()
-        {
-            for pkgdir in ["CrawlFlow", "com.CrawlFlow.desktop"] {
-                let root = base.join(pkgdir);
-                candidates.extend(plugin_candidates_from_app_dir(&root));
-            }
-        }
-
-        // Dev workspace.
-        if let Some(dev) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent() {
-            candidates.push(dev.join("plugins"));
-        }
-
-        first_existing("windows", candidates)
-    }
+fn plugin_candidates_from_dir(base: &Path) -> Vec<PathBuf> {
+    let mut c = Vec::new();
+    c.push(base.join("plugins"));
+    c.push(base.join("_up_").join("plugins"));
+    c
 }
 
-struct MacOsPluginDirResolver;
+/// Collect every plausible base directory that may contain a `plugins/` folder,
+/// in priority order. The same locations are checked on Windows, macOS and Linux
+/// so built-in plugins (e.g. Tiki Shop Crawler) are never missing from a bundle.
+fn plugin_base_dirs(app: Option<&tauri::App>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
 
-impl PluginDirResolver for MacOsPluginDirResolver {
-    fn resolve(&self, app: Option<&tauri::App>) -> Option<PathBuf> {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-
-        // Tauri-managed resource dir (Contents/Resources on macOS bundles).
-        if let Some(app_ref) = app {
-            if let Ok(resource_dir) = app_ref.path().resource_dir() {
-                candidates.extend(plugin_candidates_from_resources(&resource_dir));
+    // Beside the executable (dev / portable / NSIS root / app bundle root).
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            dirs.push(exe_dir.to_path_buf());
+            // Tauri bundle resources next to the exe (Windows NSIS, Linux).
+            dirs.push(exe_dir.join("resources"));
+            // macOS bundle: exe in Contents/MacOS/, resources in Contents/Resources/.
+            if let Some(contents_dir) = exe_dir.parent() {
+                dirs.push(contents_dir.join("Resources"));
             }
         }
-
-        // macOS bundle: exe is in Contents/MacOS/, resources in Contents/Resources/
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(exe_dir) = exe.parent() {
-                if let Some(contents_dir) = exe_dir.parent() {
-                    let resources_dir = contents_dir.join("Resources");
-                    candidates.extend(plugin_candidates_from_resources(&resources_dir));
-                }
-                candidates.extend(plugin_candidates_from_exe(exe_dir));
-            }
-        }
-
-        // User data dir (macOS ~/Library/Application Support).
-        for base in [dirs_next::data_dir()]
-            .into_iter()
-            .flatten()
-        {
-            for pkgdir in ["CrawlFlow", "com.CrawlFlow.desktop"] {
-                let root = base.join(pkgdir);
-                candidates.extend(plugin_candidates_from_app_dir(&root));
-            }
-        }
-
-        // Dev workspace.
-        if let Some(dev) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent() {
-            candidates.push(dev.join("plugins"));
-        }
-
-        first_existing("macos", candidates)
     }
+
+    // Tauri-managed resource dir (macOS Contents/Resources, Windows NSIS resources/).
+    if let Some(app_ref) = app {
+        if let Ok(resource_dir) = app_ref.path().resource_dir() {
+            dirs.push(resource_dir);
+        }
+        if let Ok(app_data_dir) = app_ref.path().app_data_dir() {
+            dirs.push(app_data_dir);
+        }
+    }
+
+    // User data dirs (user-installed plugins).
+    for base in [
+        dirs_next::data_local_dir(),
+        dirs_next::data_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for pkgdir in ["CrawlFlow", "com.CrawlFlow.desktop"] {
+            dirs.push(base.join(pkgdir));
+        }
+    }
+
+    // Dev workspace.
+    if let Some(dev) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().map(|p| p.to_path_buf()) {
+        dirs.push(dev);
+    }
+
+    dirs
 }
 
-struct LinuxPluginDirResolver;
-
-impl PluginDirResolver for LinuxPluginDirResolver {
-    fn resolve(&self, _app: Option<&tauri::App>) -> Option<PathBuf> {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(exe_dir) = exe.parent() {
-                candidates.extend(plugin_candidates_from_exe(exe_dir));
-            }
-        }
-
-        // XDG data dir (~/.local/share).
-        if let Some(data_dir) = dirs_next::data_local_dir() {
-            for pkgdir in ["CrawlFlow", "com.CrawlFlow.desktop"] {
-                let root = data_dir.join(pkgdir);
-                candidates.extend(plugin_candidates_from_app_dir(&root));
-            }
-        }
-
-        if let Some(dev) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent() {
-            candidates.push(dev.join("plugins"));
-        }
-
-        first_existing("linux", candidates)
+fn resolve_builtin_plugins_dir(app: Option<&tauri::App>) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for base in plugin_base_dirs(app) {
+        candidates.extend(plugin_candidates_from_dir(&base));
     }
+    first_existing("builtin", candidates)
 }
 
-/// Factory: detect the target OS and return the appropriate resolver.
+/// Factory: keep a single resolution path on every platform.
 fn create_plugin_dir_resolver() -> Box<dyn PluginDirResolver> {
-    match std::env::consts::OS {
-        "windows" => Box::new(WindowsPluginDirResolver),
-        "macos" => Box::new(MacOsPluginDirResolver),
-        "linux" => Box::new(LinuxPluginDirResolver),
-        _ => Box::new(WindowsPluginDirResolver),
+    // Trait kept for call-site compatibility; logic is platform-agnostic now.
+    struct SingleResolver;
+    impl PluginDirResolver for SingleResolver {
+        fn resolve(&self, app: Option<&tauri::App>) -> Option<PathBuf> {
+            resolve_builtin_plugins_dir(app)
+        }
     }
+    Box::new(SingleResolver)
 }
 
 fn get_user_plugins_dir() -> PathBuf {
